@@ -52,7 +52,7 @@ The app uses Gemini through the OpenAI-compatible API endpoint configured in the
 Clone the repository and open its directory:
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/divyanshSingh41/deep-research-agent.git
 cd deep_research_agent
 ```
 
