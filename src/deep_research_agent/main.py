@@ -6,6 +6,82 @@ from .config import settings
 from pydantic import BaseModel, Field
 import asyncio
 from .messenger import send_email
+from pathlib import Path
+from uuid import uuid4
+import chromadb
+from sentence_transformers import SentenceTransformer
+
+CHROMA_PATH = Path(__file__).resolve().parent.parent / "chroma_db"
+chroma_client = chromadb.PersistentClient(path=str(CHROMA_PATH))
+document_collection = chroma_client.get_or_create_collection(name="uploaded_research_sources")
+embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+
+def chunk_text(text : str, chunk_size : int = 1000, overlap : int = 150) -> list[str]:
+    """Split text into overlapping chunks."""
+    text = text.strip()
+    if not text:
+        return []
+    if overlap >= chunk_size:
+        raise ValueError("Overlap must be smaller than chunk size.")
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(text):
+            break
+        start = end - overlap
+    return chunks
+
+
+def index_documents(source_name: str, text: str) -> dict:
+    """Chunk a document, embed its chunks, and store them in Chroma."""
+    chunks = chunk_text(text)
+    if not chunks:
+         raise ValueError(f"No text could be extracted from {source_name}")
+    source_id = f"D-{uuid4().hex[:8]}"
+    embeddings = embedding_model.encode(chunks, normalize_embeddings=True).tolist()
+    chunk_ids = [f"{source_id}-C{index}" for index in range(len(chunks))]
+    metadatas = [
+        {
+            "source_id": source_id,
+            "source_name": source_name,
+            "chunk_index": index,
+        }
+        for index in range(len(chunks))]
+    document_collection.add(ids=chunk_ids, documents=chunks, embeddings=embeddings, metadatas=metadatas)
+    return {
+        "source_id": source_id,
+        "source_name": source_name,
+        "chunk_count": len(chunks),
+    }
+
+def retrieve_document(research_question : str, research_questions: list[str], top_k : int = 2) -> list[dict]:
+    """Retrieve relevant uploaded-document chunks for the research."""
+    if document_collection.count() == 0:
+        return []
+    queries = [research_question, *research_questions]
+    query_embeddings = embedding_model.encode(queries, normalize_embeddings=True).tolist()
+    evidence = []
+    seen_chunk_ids = set()
+    for query_embedding in query_embeddings:
+        results = document_collection.query(query_embeddings=[query_embedding], n_results=top_k, include=["documents", "metadatas"])
+        ids = results["ids"][0]
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0]
+        for chunk_id, document, metadata in zip(ids, documents, metadatas):
+            if chunk_id in seen_chunk_ids:
+                continue
+            seen_chunk_ids.add(chunk_id)
+            evidence.append({
+                "source_id": metadata["source_id"],
+                "source_name": metadata["source_name"],
+                "chunk_id": chunk_id,
+                "excerpt": document,
+            })
+    return evidence
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 gemini_api_key = settings.gemini_api_key
@@ -101,16 +177,23 @@ search_agent = Agent(name="Search Agent", model=gemini_model, instructions=searc
 writer_instructions = """
 You are a careful research report writer.
 
-You will receive a research question, a research plan, and extracted web evidence.
+You will receive:
+- A research question
+- A research plan
+- web_evidence from Tavily
+- document_evidence from user-uploaded PDF or TXT files
 
 Your responsibilities:
 1. Write a clear, well-organized report that answers the research question.
 2. Use the research plan to organize the report.
 3. Base factual claims only on the provided evidence.
 4. Do not invent facts, statistics, sources, or URLs.
-5. If the evidence is insufficient for a claim, acknowledge the limitation.
-6. Add source_ids to each section using only IDs present in the evidence.
-7. Keep the executive summary concise and the sections informative.
+5. If evidence is insufficient, acknowledge the limitation.
+6. Use web evidence and uploaded-document evidence where relevant.
+7. Preserve the source IDs exactly as provided.
+8. In each section, include source IDs for the evidence supporting its claims.
+9. Clearly distinguish uploaded-document sources from web sources.
+10. Do not describe uploaded documents as web sources, or web sources as uploaded documents.
 
 Return a structured research report.
 """
@@ -143,6 +226,8 @@ async def run_research(research_question: str):
         )
         plan = planner_result.final_output
 
+        document_evidence = retrieve_document(research_question=research_question, research_questions=plan.research_questions)
+
         search_input = {
             "research_question": research_question,
             "research_plan": plan.model_dump(),
@@ -159,6 +244,7 @@ async def run_research(research_question: str):
             "research_question": research_question,
             "research_plan": plan.model_dump(),
             "evidence": evidence.model_dump(),
+            "document_evidence": document_evidence
         }
 
         writer_result = await Runner.run(
@@ -167,7 +253,7 @@ async def run_research(research_question: str):
         )
         report = writer_result.final_output
 
-    return plan, evidence, report
+    return plan, evidence, document_evidence, report
 
 
 async def send_report_email(report: ResearchReport):
